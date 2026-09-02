@@ -107,45 +107,76 @@ const ROS_PROFILE_PATH = path.join(ROOT, 'data', 'voice-profile.json')
 
 // ── AI Providers (completely isolated from other projects) ───────────────────
 // All keys prefixed VOICE_ — new accounts, never shared
+// Models and per-model parameters were checked against the live APIs on
+// 2026-09-02. Three things are encoded here rather than assumed:
+//
+//   * `extraParams` is per MODEL, not per provider. `qwen/qwen3.x` needs
+//     `reasoning_effort: 'none'` or it streams its <think> block as the answer;
+//     `openai/gpt-oss-*` answers 400 to 'none' and wants low|medium|high.
+//   * `order` decides the fallback sequence. It used to be derived by sorting on
+//     `timeout`, which meant raising a timeout for correctness silently
+//     reshuffled which model users actually talk to.
+//   * `order` also reflects streaming behaviour: qwen3.8 emits no `reasoning`
+//     deltas and its first content token lands at chunk 2, while gpt-oss sends
+//     16 reasoning deltas before chunk 18 — which is why qwen leads.
+//
+// Cerebras was removed: every key on the account answers 402 payment_required.
 const PROVIDERS = [
   {
-    name: 'Groq-Llama',
-    key: process.env.VOICE_GROQ_API_KEY,
-    baseURL: 'https://api.groq.com/openai/v1',
-    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-    timeout: 8_000,
-  },
-  {
     name: 'Groq-Qwen3',
+    order: 1,
     key: process.env.VOICE_GROQ_QWEN_API_KEY,
     baseURL: 'https://api.groq.com/openai/v1',
-    model: 'qwen/qwen3-32b',
-    timeout: 10_000,
+    model: 'qwen/qwen3.8-27b',
+    timeout: 12_000,
     extraParams: { reasoning_effort: 'none' },
   },
   {
-    name: 'Cerebras',
-    key: process.env.VOICE_CEREBRAS_API_KEY,
-    baseURL: 'https://api.cerebras.ai/v1',
-    model: 'gpt-oss-120b',
-    timeout: 12_000,
+    name: 'Groq-GptOss',
+    order: 2,
+    key: process.env.VOICE_GROQ_API_KEY,
+    baseURL: 'https://api.groq.com/openai/v1',
+    model: 'openai/gpt-oss-120b',
+    timeout: 15_000,
+    extraParams: { reasoning_effort: 'low' },
   },
   {
     name: 'NVIDIA',
+    order: 3,
     key: process.env.VOICE_NVIDIA_API_KEY,
     baseURL: 'https://integrate.api.nvidia.com/v1',
-    model: 'meta/llama-3.3-70b-instruct',
+    model: 'openai/gpt-oss-120b',
     timeout: 30_000,
+    extraParams: { reasoning_effort: 'low' },
   },
-  // Ollama (optional local — activate by running: ollama pull qwen2.5:7b)
+  // Local last resort. Absent on Render and chusMBp, present on ATung Mac —
+  // and on the day every cloud model was retired at once it was the only thing
+  // still answering, while every chain in this file filtered it out by name.
   {
     name: 'Ollama',
+    order: 9,
     key: 'ollama',
     baseURL: process.env.VOICE_OLLAMA_URL || 'http://localhost:11434/v1',
     model: process.env.VOICE_OLLAMA_MODEL || 'qwen2.5:7b',
     timeout: 30_000,
   },
 ]
+
+// Last real outcome per provider, filled in from traffic the app already makes.
+// `/api/providers` reported only hasKey + cooling, so a live key pointed at a
+// withdrawn model rendered as a green dot — which is how four dead providers
+// went unnoticed. Nothing here probes: a probe on a spin-down free service is
+// itself a keepalive.
+const _health = {}
+function noteHealth(name, ok, why, kind) {
+  _health[name] = { ok, why: why || null, kind: ok ? null : (kind || 'structural'), at: Date.now() }
+}
+// 429/408/5xx say "busy, come back later"; 401/402/404/410 say the chain is
+// wrong and waiting will not fix it. Only the second kind is worth acting on.
+function classifyStatus(status) {
+  if (status === 408 || status === 429 || status >= 500) return 'transient'
+  return 'structural'
+}
 
 // Circuit breaker — 60s on 429, 24h on 402, isolated to this app
 const _cooldown = {}
@@ -179,7 +210,9 @@ function makeClient(p) {
 }
 
 async function callProvider(p, messages, maxTokens = 512) {
-  if (!p.key) return null
+  // Recorded, not just returned: a provider skipped for a missing key would
+  // otherwise render exactly like one that is merely idle.
+  if (!p.key) { noteHealth(p.name, false, 'no API key configured', 'structural'); return null }
   if (isCooling(p.name)) return null
 
   if (p.name === 'Ollama' && !await checkOllama(p.baseURL)) return null
@@ -196,16 +229,37 @@ async function callProvider(p, messages, maxTokens = 512) {
       },
       { signal: AbortSignal.timeout(p.timeout) }
     )
-    return (res.choices[0]?.message?.content ?? res.choices[0]?.message?.reasoning)?.trim() || null
+    const msg = res.choices[0]?.message
+    // A reasoning model that spends its budget thinking returns content as an
+    // empty STRING, not null, so `??` would hand back '' and every caller would
+    // treat it as a successful answer.
+    const text = ((msg?.content || '').trim() || (msg?.reasoning || '').trim()) || null
+    if (!text) {
+      noteHealth(p.name, false, `empty content (finish_reason=${res.choices[0]?.finish_reason})`, 'structural')
+      console.warn(`[voice] ${p.name} returned empty content (finish_reason=${res.choices[0]?.finish_reason})`)
+      return null
+    }
+    noteHealth(p.name, true)
+    // Truncation is fine for prose but fatal for the JSON callers, which is why
+    // this travels back rather than being swallowed here.
+    return res.choices[0]?.finish_reason === 'length' ? { text, truncated: true } : { text }
   } catch (err) {
     if (err?.name === 'APIUserAbortError' || err?.name === 'TimeoutError') {
       console.warn(`[voice] ${p.name} timeout (${p.timeout}ms)`)
+      noteHealth(p.name, false, `timeout after ${p.timeout}ms`, 'transient')
     } else if (err?.status === 402 || err?.message?.includes('402')) {
       setCooldown(p.name, '402')
+      noteHealth(p.name, false, 'HTTP 402 payment required', 'structural')
     } else if (err?.status === 429 || err?.message?.includes('429')) {
       setCooldown(p.name, '429')
+      noteHealth(p.name, false, 'HTTP 429 rate limited', 'transient')
     } else {
-      console.warn(`[voice] ${p.name} failed: ${err.message?.slice(0, 60)}`)
+      // The status and the message together are what tell a retired model
+      // (404) apart from a dead key (401) apart from an EOL one (410). The old
+      // 60-character truncation threw exactly that away.
+      console.warn(`[voice] ${p.name} failed: ${err.message?.slice(0, 160)}`)
+      noteHealth(p.name, false, `HTTP ${err.status || '?'} ${(err.message || '').slice(0, 120)}`,
+                 classifyStatus(err.status || 0))
     }
     return null
   }
@@ -366,7 +420,24 @@ const rebuildLimit  = rateLimit({ windowMs: 60_000, max:  3, standardHeaders: tr
 const mutateLimit   = rateLimit({ windowMs: 60_000, max: 30, standardHeaders: true, legacyHeaders: false })
 const genLimit      = rateLimit({ windowMs: 60_000, max:  5, standardHeaders: true, legacyHeaders: false })
 
-app.get('/health', (req, res) => res.json({ ok: true, service: 'voice-trainer', v: 2 }))
+// `ok` stays true and the status stays 200 whatever the providers are doing:
+// Render uses this path to gate deploys, so failing it on a dead upstream would
+// turn a model retirement into a failed deploy or a restart loop. The extra
+// fields are the honest part — `ok: true` alone is how four retired models went
+// unnoticed for weeks. Replayed from real traffic; this never probes.
+app.get('/health', (req, res) => {
+  const seen = PROVIDERS.map(p => _health[p.name]).filter(Boolean)
+  const structural = PROVIDERS
+    .filter(p => _health[p.name]?.ok === false && _health[p.name]?.kind === 'structural')
+    .map(p => `${p.name}(${p.model}): ${_health[p.name].why}`)
+  res.json({
+    ok: true,
+    service: 'voice-trainer',
+    v: 2,
+    aiReady: seen.length === 0 ? null : seen.some(h => h.ok),
+    structuralFailures: structural,
+  })
+})
 
 app.get('/api/topic', topicLimit, async (req, res) => {
   const category = req.query.category || 'greeting'
@@ -388,6 +459,10 @@ app.get('/api/topic', topicLimit, async (req, res) => {
     },
   ]
   const aiTopic = await callProviderFallback(topicPrompt, 120)
+  // The canned list is a good safety net and a terrible status report: when every
+  // provider was dead this endpoint kept answering with pre-written scenarios and
+  // nothing, anywhere, said the AI had stopped working.
+  if (!aiTopic) console.warn('[voice] topic: no provider produced a scenario — serving a pre-built one')
 
   // Fall back to pre-built topics
   const fallbacks = FALLBACK_TOPICS[category] || FALLBACK_TOPICS.greeting
@@ -421,6 +496,12 @@ const STYLE_SCHEMA = `{
   "openers": ["開頭習慣"],
   "styleNote": "一句描述這個人的說話風格"
 }`
+
+// Measured against the live models on 2026-09-02 with the real analyze prompt.
+// At the previous 400, gpt-oss-120b came back truncated 1 run in 4 — reasoning
+// took 306 of the 400 tokens and the JSON was cut mid-object. At 700 it was
+// 6/6, with reasoning peaking at 299 and the answer needing roughly 200 more.
+const ANALYZE_TOKENS = 700
 
 function buildAnalyzeMessages(topic, userMsg) {
   return [
@@ -544,14 +625,16 @@ app.post('/api/analyze', analyzeLimit, requireAuth, async (req, res) => {
 
   let merged
   if (fast) {
-    // Fast path: try providers in speed order, stop at first success
-    const raw = await callProviderFallback(messages, 400)
+    // Fast path: first provider whose answer actually parses. Passing the
+    // validator is what makes "answered, but truncated JSON" fall through to
+    // the next provider instead of ending the request in a 503.
+    const raw = await callProviderFallback(messages, ANALYZE_TOKENS, t => !!parseStyleJSON(t))
     const analysis = parseStyleJSON(raw)
     if (!analysis) return res.status(503).json({ error: 'Analysis failed — try again' })
     merged = { ...analysis, styleNotes: analysis.styleNote ? [analysis.styleNote] : [], modelCount: 1 }
   } else {
-    const results = await Promise.all(PROVIDERS.map(p => callProvider(p, messages, 400)))
-    merged = mergeAnalyses(results.map(parseStyleJSON))
+    const results = await Promise.all(PROVIDERS.map(p => callProvider(p, messages, ANALYZE_TOKENS)))
+    merged = mergeAnalyses(results.map(r => parseStyleJSON(r?.text)))
     if (!merged) return res.status(503).json({ error: 'All AI providers failed — check your API keys in .env' })
   }
 
@@ -801,14 +884,14 @@ ${examples}
   // Use Groq-Qwen3 first for template generation (best instruction-following), then fallback
   const templateCandidates = PROVIDERS
     .filter(p => !isCooling(p.name) && p.key && p.name !== 'Ollama')
-    .sort((a, b) => (a.name === 'Groq-Qwen3' ? -1 : b.name === 'Groq-Qwen3' ? 1 : a.timeout - b.timeout))
+    .sort((a, b) => a.order - b.order)
 
   let rawTemplates = null
   for (const p of templateCandidates) {
-    const raw = await callProvider(p, templatePrompt, 1000)
-    if (!raw) continue
+    const r = await callProvider(p, templatePrompt, 1000)
+    if (!r) continue
     try {
-      const match = raw.match(/\{[\s\S]*\}/)
+      const match = r.text.match(/\{[\s\S]*\}/)
       if (match) { rawTemplates = JSON.parse(match[0]); break }
     } catch { continue }
   }
@@ -837,14 +920,27 @@ ${examples}
 
 // ── API: Provider status ──────────────────────────────────────────────────────
 
+// `hasKey` says a key is present, which is not the same as the provider being
+// able to answer: a live key pointed at a withdrawn model showed up here — and
+// as a green dot in the UI — exactly like a healthy one. `ok` carries the last
+// real outcome instead. It is replayed from traffic the app already made; this
+// endpoint never probes, because a probe on a spin-down free service is itself
+// a keepalive (a forgotten tab polling this very route once burned the pool).
 app.get('/api/providers', (req, res) => {
-  res.json(PROVIDERS.map(p => ({
-    name: p.name,
-    model: p.model,
-    hasKey: !!p.key && p.key !== 'ollama',
-    isOllama: p.name === 'Ollama',
-    cooling: _cooldown[p.name] ? Math.ceil((_cooldown[p.name] - Date.now()) / 1000) : 0,
-  })))
+  res.json(PROVIDERS.map(p => {
+    const h = _health[p.name]
+    return {
+      name: p.name,
+      model: p.model,
+      hasKey: !!p.key && p.key !== 'ollama',
+      isOllama: p.name === 'Ollama',
+      cooling: _cooldown[p.name] ? Math.ceil((_cooldown[p.name] - Date.now()) / 1000) : 0,
+      ok: h ? h.ok : null,          // null = not exercised yet, not "healthy"
+      kind: h ? h.kind : null,      // 'structural' will not recover on its own
+      why: h ? h.why : null,
+      checkedAt: h ? new Date(h.at).toISOString() : null,
+    }
+  }))
 })
 
 // ── API: Get session memories ─────────────────────────────────────────────────
@@ -1021,43 +1117,80 @@ function wisdomRef() {
 
 // ── SSE streaming helper ─────────────────────────────────────────────────────
 
-async function streamToClient(res, provider, chatMsgs, maxTokens) {
+// Streams one provider's answer. Returns how many characters actually reached
+// the client, so the caller can decide whether falling through to the next
+// provider is still possible (it is, as long as nothing has been written yet).
+async function streamOnce(provider, chatMsgs, maxTokens, write, isClosed) {
+  let emitted = 0
+  const client = makeClient(provider)
+  const stream = await client.chat.completions.create({
+    model: provider.model,
+    messages: chatMsgs,
+    max_tokens: maxTokens,
+    temperature: 0.75,
+    stream: true,
+    ...(provider.extraParams || {}),
+  })
+  for await (const chunk of stream) {
+    if (isClosed()) break
+    // Content only. This used to be `content ?? reasoning`, which on a reasoning
+    // model renders the chain of thought as the assistant's reply — gpt-oss
+    // sends 16 reasoning deltas before its first real token.
+    const token = chunk.choices[0]?.delta?.content
+    if (token) { emitted += token.length; write({ token }) }
+  }
+  return emitted
+}
+
+async function streamToClient(res, providers, chatMsgs, maxTokens) {
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache')
   res.setHeader('Connection', 'keep-alive')
 
   let closed = false
   res.on('close', () => { closed = true })
+  const isClosed = () => closed
 
   const write = (obj) => {
     if (!closed && !res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`)
   }
 
-  // Prevent proxy/Render from closing idle SSE connections (esp. NVIDIA 30s startup)
+  // Prevent proxy/Render from closing idle SSE connections during slow providers
   const heartbeat = setInterval(() => {
     if (!closed && !res.writableEnded) res.write(': ping\n\n')
   }, 15_000)
 
+  const list = Array.isArray(providers) ? providers : [providers]
+  const problems = []
   try {
-    const client = makeClient(provider)
-    const stream = await client.chat.completions.create({
-      model: provider.model,
-      messages: chatMsgs,
-      max_tokens: maxTokens,
-      temperature: 0.75,
-      stream: true,
-      ...(provider.extraParams || {}),
-    })
-    for await (const chunk of stream) {
-      if (closed) break
-      const token = chunk.choices[0]?.delta?.content ?? chunk.choices[0]?.delta?.reasoning
-      if (token) write({ token })
+    for (const provider of list) {
+      let emitted = 0
+      try {
+        emitted = await streamOnce(provider, chatMsgs, maxTokens, write, isClosed)
+      } catch (err) {
+        if (err?.status === 402) { setCooldown(provider.name, '402'); noteHealth(provider.name, false, 'HTTP 402 payment required', 'structural') }
+        else if (err?.status === 429) { setCooldown(provider.name, '429'); noteHealth(provider.name, false, 'HTTP 429 rate limited', 'transient') }
+        else noteHealth(provider.name, false, `HTTP ${err?.status || '?'} ${(err?.message || '').slice(0, 120)}`, classifyStatus(err?.status || 0))
+        problems.push(`${provider.name}: ${err?.status || '?'} ${(err?.message || '').slice(0, 120)}`)
+        // Nothing has reached the client yet, so the next provider can still
+        // take over on the same connection. Previously any failure here ended
+        // the conversation with "stream interrupted" and no second attempt.
+        continue
+      }
+      if (closed) return
+      if (emitted > 0) {
+        noteHealth(provider.name, true)
+        if (problems.length) console.warn(`[voice] stream fell through — ${problems.join(' | ')} → served by ${provider.name}`)
+        return
+      }
+      // A completed stream that delivered zero characters looks identical to a
+      // working one from the client's side: [DONE] arrives and the bubble is
+      // empty. Treat it as a failure and let the next provider try.
+      noteHealth(provider.name, false, 'streamed zero content', 'structural')
+      problems.push(`${provider.name}: streamed zero content`)
     }
-  } catch (err) {
-    if (err?.status === 402) setCooldown(provider.name, '402')
-    else if (err?.status === 429) setCooldown(provider.name, '429')
-    console.warn(`[voice] ${provider.name} stream error: ${err.message?.slice(0, 60)}`)
-    write({ error: 'stream interrupted' })
+    console.error(`[voice] ALL STREAM PROVIDERS FAILED — ${problems.join(' | ')}`)
+    write({ error: 'AI 服務暫時無法回應，請稍後再試。' })
   } finally {
     clearInterval(heartbeat)
     if (!res.writableEnded) {
@@ -1067,20 +1200,35 @@ async function streamToClient(res, provider, chatMsgs, maxTokens) {
   }
 }
 
-function pickFastProvider() {
+// Ordering is explicit. It used to be `sort((a,b) => a.timeout - b.timeout)`,
+// so a timeout raised for correctness silently changed which model answered.
+// Ollama is included: it used to be filtered out by name in every chain, which
+// on the day the cloud models were withdrawn left the only provider still
+// answering on this machine unreachable from any code path.
+function chain() {
   return PROVIDERS
-    .filter(p => !isCooling(p.name) && p.key && p.name !== 'Ollama' && p.name !== 'Groq-Qwen3')
-    .sort((a, b) => a.timeout - b.timeout)[0]
+    .filter(p => !isCooling(p.name) && p.key)
+    .sort((a, b) => a.order - b.order)
 }
 
-async function callProviderFallback(messages, maxTokens) {
-  const candidates = PROVIDERS
-    .filter(p => !isCooling(p.name) && p.key && p.name !== 'Ollama')
-    .sort((a, b) => a.timeout - b.timeout)
-  for (const p of candidates) {
-    const result = await callProvider(p, messages, maxTokens)
-    if (result) return result
+// `validate` lets a caller reject an answer that arrived but is unusable, and
+// move on to the next provider. Without it the loop stopped at the first
+// non-empty string: a truncated JSON body counted as success, the caller failed
+// to parse it, and the remaining providers were never tried.
+async function callProviderFallback(messages, maxTokens, validate) {
+  const problems = []
+  for (const p of chain()) {
+    const r = await callProvider(p, messages, maxTokens)
+    if (!r) { problems.push(`${p.name}: ${_health[p.name]?.why || 'no answer'}`); continue }
+    if (validate && !validate(r.text)) {
+      problems.push(`${p.name}: unusable${r.truncated ? ' (truncated at max_tokens)' : ''}`)
+      noteHealth(p.name, false, `unusable output${r.truncated ? ' — truncated' : ''}`, 'structural')
+      continue
+    }
+    if (problems.length) console.warn(`[voice] fell through — ${problems.join(' | ')} → served by ${p.name}`)
+    return r.text
   }
+  if (problems.length) console.error(`[voice] ALL PROVIDERS FAILED — ${problems.join(' | ')}`)
   return null
 }
 
@@ -1132,10 +1280,14 @@ app.post('/api/assistant/chat/stream', streamLimit, requireAuth, async (req, res
     chatMsgs.push({ role: 'user', content: userMessage })
   }
 
-  const provider = pickFastProvider()
-  if (!provider) return res.status(503).json({ error: 'no providers available' })
+  // The whole chain in `order`. This used to be a single provider with no
+  // alternative, so one dead model ended the conversation. Grouping by
+  // Grouping by streaming behaviour first was worse than plain order: it
+  // floated local Ollama (order 9) ahead of both cloud models.
+  const providers = chain()
+  if (!providers.length) return res.status(503).json({ error: 'no providers available' })
 
-  await streamToClient(res, provider, chatMsgs, 280)
+  await streamToClient(res, providers, chatMsgs, 280)
 })
 
 // Style scenario seeds — rotate so each session uses a different angle
@@ -1178,10 +1330,10 @@ app.post('/api/style/chat/stream', streamLimit, requireAuth, async (req, res) =>
     chatMsgs.push({ role: 'user', content: userMessage })
   }
 
-  const provider = pickFastProvider()
-  if (!provider) return res.status(503).json({ error: 'no providers available' })
+  const providers = chain()
+  if (!providers.length) return res.status(503).json({ error: 'no providers available' })
 
-  await streamToClient(res, provider, chatMsgs, 300)
+  await streamToClient(res, providers, chatMsgs, 300)
 })
 
 // ── API: Coach tip ─────────────────────────────────────────────────────────────
@@ -1201,9 +1353,10 @@ app.post('/api/coach', coachLimit, requireAuth, async (req, res) => {
     },
   ]
 
-  const fast = pickFastProvider()
-
-  const tip = fast ? await callProvider(fast, coachMsgs, 80) : null
+  // Was a single provider whose only alternative was a canned encouragement, so
+  // a dead model reached the user as generic praise rather than as a failure.
+  // The canned line stays as a last resort, but every provider is tried first.
+  const tip = await callProviderFallback(coachMsgs, 80)
   res.json({ tip: tip?.replace(/^[「"']|[」"']$/g, '') || '很棒！繼續保持你的自然風格 👍' })
 })
 

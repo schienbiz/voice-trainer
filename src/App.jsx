@@ -932,13 +932,28 @@ export default function App() {
 
             <div style={{ borderTop: '1px solid #1e1e2a', marginTop: 12, paddingTop: 12, padding: '12px 16px 0' }}>
               <div style={{ fontSize: 11, color: '#555', fontWeight: 600, letterSpacing: 1, marginBottom: 8, textTransform: 'uppercase' }}>AI 分析器</div>
-              {providers.map(p => (
-                <div key={p.name} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '3px 0', fontSize: 11 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: p.cooling > 0 ? '#f59e0b' : p.hasKey || p.isOllama ? '#22c55e' : '#ef4444', flexShrink: 0 }} />
-                  <span style={{ color: p.hasKey || p.isOllama ? '#888' : '#555', flex: 1 }}>{p.name}</span>
-                  {p.cooling > 0 && <span style={{ color: '#f59e0b', fontSize: 10 }}>{p.cooling}s</span>}
-                </div>
-              ))}
+              {providers.map(p => {
+                // The dot used to be green whenever a key was present, so a key
+                // pointing at a withdrawn model looked exactly like a working
+                // provider. It now reports the last real outcome: grey until the
+                // provider has actually been used, red only for failures that
+                // will not recover on their own.
+                const usable = p.hasKey || p.isOllama
+                const dot =
+                  !usable        ? '#ef4444' :
+                  p.cooling > 0  ? '#f59e0b' :
+                  p.ok === false ? (p.kind === 'transient' ? '#f59e0b' : '#ef4444') :
+                  p.ok === true  ? '#22c55e' : '#3f3f52'
+                return (
+                  <div key={p.name} title={p.why || (p.ok === null ? '尚未使用過' : '')} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '3px 0', fontSize: 11 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: '50%', background: dot, flexShrink: 0 }} />
+                    <span style={{ color: usable ? '#888' : '#555', flex: 1 }}>{p.name}</span>
+                    {p.cooling > 0 && <span style={{ color: '#f59e0b', fontSize: 10 }}>{p.cooling}s</span>}
+                    {p.ok === false && p.kind === 'structural' && p.cooling === 0 &&
+                      <span style={{ color: '#ef4444', fontSize: 10 }}>失效</span>}
+                  </div>
+                )
+              })}
             </div>
           </div>
         )}
