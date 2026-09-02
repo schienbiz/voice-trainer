@@ -103,7 +103,7 @@ const CONV_FILE    = path.join(DATA_DIR, 'conversations.json')
 // ── Relationship OS export path (Syncthing syncs this automatically) ────────
 const ROS_PROFILE_PATH = path.join(ROOT, 'data', 'voice-profile.json')
 // Same file — Syncthing syncs ~/CloudSync/voice-trainer/data/ to chusMBp
-// Relationship OS reads from /Users/chuchuchien0430/CloudSync/voice-trainer/data/voice-profile.json
+// Relationship OS reads the same file from its own machine's CloudSync/voice-trainer/data/
 
 // ── AI Providers (completely isolated from other projects) ───────────────────
 // All keys prefixed VOICE_ — new accounts, never shared
