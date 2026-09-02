@@ -1,14 +1,14 @@
 #!/bin/bash
 # Launcher for the voice-trainer LaunchAgents.
 #
-# The ATung Mac plist named /usr/local/bin/node directly. That binary no longer
-# exists there (node now lives only under nvm), but the already-running process
+# One host's plist named /usr/local/bin/node directly. That binary no longer
+# exists there (node lives only under nvm now), but the already-running process
 # held the deleted file's inode and kept serving — so the service looked healthy
 # while being unable to survive its next restart. Resolving node at launch time
 # means an nvm version bump cannot silently re-break it.
 #
-# chusMBp still has /usr/local/bin/node, so this script must work on both: it
-# takes whatever node it can find, in preference order.
+# The other host still does have /usr/local/bin/node, so this script has to work
+# either way: it takes whatever node it can find, in preference order.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

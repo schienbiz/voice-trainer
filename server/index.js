@@ -149,9 +149,10 @@ const PROVIDERS = [
     timeout: 30_000,
     extraParams: { reasoning_effort: 'low' },
   },
-  // Local last resort. Absent on Render and chusMBp, present on ATung Mac —
-  // and on the day every cloud model was retired at once it was the only thing
-  // still answering, while every chain in this file filtered it out by name.
+  // Local last resort — present on some hosts, absent on others (including the
+  // cloud deployment). On the day every cloud model was retired at once it was
+  // the only thing still answering, while every chain here filtered it out by
+  // name. `checkOllama` makes its absence cost ~0 where it is not installed.
   {
     name: 'Ollama',
     order: 9,
