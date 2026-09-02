@@ -395,7 +395,21 @@ const FALLBACK_TOPICS = {
 const VALID_CATEGORY_IDS = new Set(Object.keys(CATEGORIES))
 
 // ── Auth (optional) ───────────────────────────────────────────────────────────
-// Set VOICE_ADMIN_TOKEN in .env to require X-Voice-Token header on all write endpoints.
+// Set VOICE_ADMIN_TOKEN in .env to require the X-Voice-Token header.
+//
+// This used to guard writes only, which left the reads that return the same
+// data wide open: GET /api/export answered 401 while GET /api/history handed
+// the user's verbatim speech samples to anyone who asked, and GET /api/profile
+// did the same for the style profile. DELETE /api/history/:id was protected but
+// the read of that identical record was not. Checked against the deployed
+// service, not just the source: /api/export and /api/session/memories returned
+// 401 and /api/history returned 200 with real conversations in it.
+//
+// GET /api/topic is behind the token for a different reason — it runs the LLM
+// chain, so unauthenticated it is a free proxy onto the account's quota, capped
+// only by a per-IP rate limit that any pool of IPs walks around.
+//
+// /health stays open: Render gates deploys on it.
 // sendBeacon calls (beforeunload) pass it as ?token= query param instead.
 const ADMIN_TOKEN = process.env.VOICE_ADMIN_TOKEN || ''
 function requireAuth(req, res, next) {
@@ -440,7 +454,7 @@ app.get('/health', (req, res) => {
   })
 })
 
-app.get('/api/topic', topicLimit, async (req, res) => {
+app.get('/api/topic', topicLimit, requireAuth, async (req, res) => {
   const category = req.query.category || 'greeting'
   if (!VALID_CATEGORY_IDS.has(category)) return res.status(400).json({ error: 'invalid category' })
   const usedTopics = readTopicsUsed()
@@ -662,13 +676,13 @@ app.post('/api/analyze', analyzeLimit, requireAuth, async (req, res) => {
 
 // ── API: Get profile ──────────────────────────────────────────────────────────
 
-app.get('/api/profile', (req, res) => {
+app.get('/api/profile', requireAuth, (req, res) => {
   res.json(readProfile())
 })
 
 // ── API: History ──────────────────────────────────────────────────────────────
 
-app.get('/api/history', (req, res) => {
+app.get('/api/history', requireAuth, (req, res) => {
   const all = readConvs().filter(c => !c.deleted)
   const limit = Math.min(Math.max(1, parseInt(req.query.limit) || 200), 200)
   const category = req.query.category
@@ -796,7 +810,7 @@ async function pushTemplatesToROS(templates) {
 
 // ── API: Get current templates ────────────────────────────────────────────────
 
-app.get('/api/templates', (req, res) => {
+app.get('/api/templates', requireAuth, (req, res) => {
   const tmpl = readTemplates()
   if (!tmpl) return res.json(null)
   res.json(tmpl)
@@ -927,7 +941,7 @@ ${examples}
 // real outcome instead. It is replayed from traffic the app already made; this
 // endpoint never probes, because a probe on a spin-down free service is itself
 // a keepalive (a forgotten tab polling this very route once burned the pool).
-app.get('/api/providers', (req, res) => {
+app.get('/api/providers', requireAuth, (req, res) => {
   res.json(PROVIDERS.map(p => {
     const h = _health[p.name]
     return {
@@ -1366,6 +1380,11 @@ app.post('/api/coach', coachLimit, requireAuth, async (req, res) => {
 if (process.env.NODE_ENV === 'production') {
   const distDir = path.join(ROOT, 'dist')
   app.use(express.static(distDir))
+  // An unknown /api path fell through to the SPA and answered the index page
+  // with a 200, so a typo'd or renamed endpoint reached the client as a JSON
+  // parse error rather than a 404. Verified against the deployed service:
+  // GET /api/definitely-not-real returned 200 text/html.
+  app.all('/api/*', (req, res) => res.status(404).json({ error: `no such endpoint: ${req.method} ${req.path}` }))
   app.get('*', (req, res) => res.sendFile(path.join(distDir, 'index.html')))
 } else {
   // Dev: proxy Vite
@@ -1489,5 +1508,15 @@ async function initDB() {
 const PORT = process.env.PORT || 3005
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`[voice-trainer] started on http://localhost:${PORT}`)
+  // 0.0.0.0 is deliberate — the PWA is used from a phone on the same network.
+  // But `requireAuth` is a no-op when no token is configured, so that pairing
+  // means every endpoint, including the verbatim conversation history, is
+  // readable by anything on whatever network this machine has joined. Silence
+  // here would make an open door look identical to a closed one.
+  if (!ADMIN_TOKEN) {
+    console.warn(`[voice-trainer] ⚠ VOICE_ADMIN_TOKEN is not set and the server is bound to 0.0.0.0 —`)
+    console.warn(`[voice-trainer] ⚠ GET /api/history and /api/profile are readable by anyone on this network.`)
+    console.warn(`[voice-trainer] ⚠ Set VOICE_ADMIN_TOKEN in .env, or bind to 127.0.0.1, if that is not intended.`)
+  }
   initDB()
 })

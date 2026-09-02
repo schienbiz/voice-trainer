@@ -1,8 +1,17 @@
+# Manual redeploys only.
+#
+# The Render service has autoDeploy enabled, so this workflow firing on push
+# meant every commit produced TWO deploys: Render's own `new_commit` build, then
+# this one via `api` seven seconds later, immediately deactivating the first.
+# Every push since this workflow was added did that — 2026-07-19 and both
+# 2026-09-02 pushes are all visible in the deploy list as new_commit/api pairs.
+#
+# Keeping it on workflow_dispatch preserves the useful case (forcing a rebuild
+# without a commit) and drops the duplicate.
 name: Deploy to Render
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
   deploy:

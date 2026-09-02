@@ -224,28 +224,35 @@ export default function App() {
     window.speechSynthesis.speak(utt)
   }, [ttsEnabled, ttsVoices])
 
+  // These four reads now carry the token: the server used to serve the profile,
+  // the verbatim history and the templates to anyone at all, while refusing the
+  // export of that same data without it.
   const fetchProfile = useCallback(async () => {
-    const r = await fetch(`${API}/profile`)
+    const r = await fetch(`${API}/profile`, { headers: getAuthHeaders() })
+    if (handleAuthFail(r.status)) return
     if (r.ok) setProfile(await r.json())
-  }, [])
+  }, [handleAuthFail])
 
   const fetchProviders = useCallback(async () => {
-    const r = await fetch(`${API}/providers`)
+    const r = await fetch(`${API}/providers`, { headers: getAuthHeaders() })
+    if (handleAuthFail(r.status)) return
     if (r.ok) setProviders(await r.json())
-  }, [])
+  }, [handleAuthFail])
 
   const fetchHistory = useCallback(async () => {
-    const r = await fetch(`${API}/history?limit=200`)
+    const r = await fetch(`${API}/history?limit=200`, { headers: getAuthHeaders() })
+    if (handleAuthFail(r.status)) return
     if (r.ok) setHistory(await r.json())
-  }, [])
+  }, [handleAuthFail])
 
   const fetchTemplates = useCallback(async () => {
-    const r = await fetch(`${API}/templates`)
+    const r = await fetch(`${API}/templates`, { headers: getAuthHeaders() })
+    if (handleAuthFail(r.status)) return
     if (r.ok) {
       const data = await r.json()
       if (data) setTemplates(data)
     }
-  }, [])
+  }, [handleAuthFail])
 
   const fetchMemories = useCallback(async () => {
     const r = await fetch(`${API}/session/memories`, { headers: getAuthHeaders() })
@@ -308,7 +315,10 @@ export default function App() {
     setLastAnalysis(null)
     setCoachTip(null)
     try {
-      const r = await fetch(`${API}/topic?category=${cat}`)
+      // Token required: this route runs the LLM chain, so leaving it open made
+      // it a free proxy onto the account's quota.
+      const r = await fetch(`${API}/topic?category=${cat}`, { headers: getAuthHeaders() })
+      if (handleAuthFail(r.status)) return
       if (r.ok) setTopic(await r.json())
     } finally {
       setLoading(l => ({ ...l, topic: false }))
